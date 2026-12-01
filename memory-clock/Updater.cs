@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -7,10 +8,9 @@ using System.Net;
 using System.Reflection;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
-using System.Security.AccessControl;
 using System.Security.Cryptography;
-using System.Security.Principal;
 using System.Text;
+using System.Threading;
 
 namespace MemoryClock
 {
@@ -23,7 +23,7 @@ namespace MemoryClock
         internal readonly long SizeBytes;
         internal readonly string ExpectedSha256;
 
-        internal UpdateInfo(Version version, string tag, string downloadUrl, string releaseUrl, long sizeBytes, string expectedSha256 = null)
+        internal UpdateInfo(Version version, string tag, string downloadUrl, string releaseUrl, long sizeBytes, string expectedSha256)
         {
             Version = version;
             Tag = tag;
@@ -47,15 +47,26 @@ namespace MemoryClock
         internal const string LatestApiUrl = "https://api.github.com/repos/M47E1/memory-clock/releases/latest";
         private const string OfficialDownloadPrefix = "/M47E1/memory-clock/releases/download/";
         private const string PortableAssetName = "MemoryClock-portable.zip";
+        private const int MaxJsonBytes = 256 * 1024;
         private const long MaxPackageBytes = 50L * 1024 * 1024;
         private const long MaxExtractedBytes = 100L * 1024 * 1024;
         private const int MaxRedirects = 5;
+        private const int ApiDeadlineMs = 15000;
+        private const int DownloadDeadlineMs = 90000;
         private static readonly string[] AllowedHosts =
         {
             "api.github.com",
             "github.com",
             "objects.githubusercontent.com",
             "release-assets.githubusercontent.com"
+        };
+        private static readonly HashSet<string> AllowedPackageFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "MemoryClock.exe",
+            "MemoryClock.exe.config",
+            "LICENSE",
+            "README.md",
+            "MemoryClock-source.zip"
         };
 
         [DataContract]
@@ -82,7 +93,7 @@ namespace MemoryClock
             get
             {
                 Version raw = Assembly.GetExecutingAssembly().GetName().Version;
-                return Normalize(raw ?? new Version(1, 6, 1, 0));
+                return Normalize(raw ?? new Version(1, 6, 2, 0));
             }
         }
 
@@ -152,6 +163,8 @@ namespace MemoryClock
         internal static UpdateInfo ParseReleaseJson(string json, Version currentVersion)
         {
             if (string.IsNullOrWhiteSpace(json)) return null;
+            if (Encoding.UTF8.GetByteCount(json) > MaxJsonBytes)
+                throw new InvalidDataException("发布信息体积异常。");
             ReleasePayload payload;
             var serializer = new DataContractJsonSerializer(typeof(ReleasePayload));
             using (var stream = new MemoryStream(Encoding.UTF8.GetBytes(json)))
@@ -162,24 +175,35 @@ namespace MemoryClock
             foreach (ReleaseAsset asset in payload.Assets)
             {
                 if (asset == null || !string.Equals(asset.Name, PortableAssetName, StringComparison.OrdinalIgnoreCase)) continue;
-                if (!IsOfficialAssetUrl(asset.BrowserDownloadUrl)) continue;
-                if (asset.Size <= 0 || asset.Size > MaxPackageBytes) continue;
+                if (!IsOfficialAssetUrl(asset.BrowserDownloadUrl))
+                    throw new InvalidDataException("新版本下载地址不受信任，已拒绝更新。");
+                if (asset.Size <= 0 || asset.Size > MaxPackageBytes)
+                    throw new InvalidDataException("新版本安装包体积异常，已拒绝更新。");
+                string sha256 = ParseSha256Digest(asset.Digest);
+                // Require a valid SHA-256 digest from the GitHub release metadata; never fail open or misreport as up-to-date.
+                if (string.IsNullOrEmpty(sha256))
+                    throw new InvalidDataException("新版本缺少有效的 SHA-256 校验值，已拒绝更新。");
                 return new UpdateInfo(remote, payload.TagName, asset.BrowserDownloadUrl, payload.HtmlUrl ?? "",
-                    asset.Size, ParseSha256Digest(asset.Digest));
+                    asset.Size, sha256);
             }
             return null;
         }
 
         internal static UpdateInfo CheckLatest(Version currentVersion = null)
         {
-            EnsureTls12();
             Version baseline = currentVersion ?? CurrentVersion;
-            using (HttpWebResponse response = GetVerifiedResponse(new Uri(LatestApiUrl), "application/vnd.github+json", 10000))
-            using (Stream stream = response.GetResponseStream())
-            using (var reader = new StreamReader(stream, Encoding.UTF8))
-            {
-                return ParseReleaseJson(reader.ReadToEnd(), baseline);
-            }
+            UpdateInfo result = null;
+            RunWithVerifiedResponse(new Uri(LatestApiUrl), "application/vnd.github+json", ApiDeadlineMs, "更新检查超时。",
+                (response, deadline) =>
+                {
+                    using (Stream stream = response.GetResponseStream())
+                    {
+                        if (stream == null) throw new InvalidDataException("更新服务未返回内容。");
+                        byte[] bytes = ReadBoundedBytes(stream, MaxJsonBytes, deadline, ApiDeadlineMs, "发布信息体积异常。", "更新检查超时。");
+                        result = ParseReleaseJson(Encoding.UTF8.GetString(bytes), baseline);
+                    }
+                });
+            return result;
         }
 
         internal static string ComputeSha256Hex(string filePath)
@@ -194,51 +218,39 @@ namespace MemoryClock
             }
         }
 
-        internal static string CreateWorkspaceDirectory(bool restrictToAdmin)
+        internal static void ExtractVerifiedPackage(string zipPath, string stagingDir, Version currentVersion, Version expectedVersion, string expectedSha256)
         {
-            string root = Path.Combine(Path.GetTempPath(), "MemoryClock-upd-" + Guid.NewGuid().ToString("N"));
-            if (restrictToAdmin)
-            {
-                var acl = new DirectorySecurity();
-                acl.SetAccessRuleProtection(true, false);
-                foreach (WellKnownSidType sid in new[] { WellKnownSidType.BuiltinAdministratorsSid, WellKnownSidType.LocalSystemSid })
-                    acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(sid, null),
-                        FileSystemRights.FullControl,
-                        InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
-                        PropagationFlags.None, AccessControlType.Allow));
-                Directory.CreateDirectory(root, acl);
-            }
-            else
-            {
-                Directory.CreateDirectory(root);
-            }
-            return root;
-        }
+            string normalizedSha = ParseSha256Digest("sha256:" + (expectedSha256 ?? ""));
+            if (string.IsNullOrEmpty(normalizedSha))
+                throw new InvalidDataException("更新包缺少有效的 SHA-256 校验值，已中止安装。");
+            string actualSha = ComputeSha256Hex(zipPath);
+            if (!string.Equals(actualSha, normalizedSha, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("更新包校验和不一致，已中止安装。");
 
-        internal static void ExtractVerifiedPackage(string zipPath, string stagingDir, Version currentVersion, Version expectedVersion, string expectedSha256 = null)
-        {
-            if (!string.IsNullOrEmpty(expectedSha256))
-            {
-                string actual = ComputeSha256Hex(zipPath);
-                if (!string.Equals(actual, expectedSha256, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException("更新包校验和不一致，已中止安装。");
-            }
             Directory.CreateDirectory(stagingDir);
             string fullRoot = Path.GetFullPath(stagingDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
                 + Path.DirectorySeparatorChar;
             long extractedBytes = 0;
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
             using (ZipArchive archive = ZipFile.OpenRead(zipPath))
             {
-                int extracted = 0;
+                if (archive.Entries.Count != AllowedPackageFiles.Count)
+                    throw new InvalidDataException("更新包文件数量异常，已中止安装。");
                 foreach (ZipArchiveEntry entry in archive.Entries)
                 {
-                    if (string.IsNullOrEmpty(entry.Name)) continue;
-                    string relative = entry.FullName.Replace('/', Path.DirectorySeparatorChar);
-                    if (Path.IsPathRooted(relative)) throw new InvalidDataException("更新包内包含非法路径。");
-                    string destination = Path.GetFullPath(Path.Combine(stagingDir, relative));
+                    if (string.IsNullOrEmpty(entry.Name) ||
+                        entry.FullName.IndexOf('/') >= 0 || entry.FullName.IndexOf('\\') >= 0 ||
+                        !string.Equals(entry.FullName, entry.Name, StringComparison.Ordinal))
+                        throw new InvalidDataException("更新包包含不允许的子目录或路径条目。");
+                    if (!AllowedPackageFiles.Contains(entry.Name))
+                        throw new InvalidDataException("更新包包含未列入白名单的文件：" + entry.Name);
+                    if (!seen.Add(entry.Name))
+                        throw new InvalidDataException("更新包包含重复文件条目：" + entry.Name);
+
+                    string destination = Path.GetFullPath(Path.Combine(stagingDir, entry.Name));
                     if (!destination.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase))
                         throw new InvalidDataException("更新包内包含越界路径。");
-                    Directory.CreateDirectory(Path.GetDirectoryName(destination));
                     using (Stream input = entry.Open())
                     using (FileStream output = File.Create(destination))
                     {
@@ -252,13 +264,18 @@ namespace MemoryClock
                             output.Write(buf, 0, n);
                         }
                     }
-                    extracted++;
                 }
-                if (extracted == 0) throw new InvalidDataException("更新包为空。");
             }
+
+            if (seen.Count != AllowedPackageFiles.Count)
+                throw new InvalidDataException("更新包缺少必需文件，已中止安装。");
+
             string stagedExe = Path.Combine(stagingDir, "MemoryClock.exe");
+            string stagedConfig = Path.Combine(stagingDir, "MemoryClock.exe.config");
             if (!File.Exists(stagedExe) || new FileInfo(stagedExe).Length < 1024)
                 throw new InvalidDataException("更新包缺少有效的 MemoryClock.exe。");
+            if (!File.Exists(stagedConfig) || new FileInfo(stagedConfig).Length == 0)
+                throw new InvalidDataException("更新包缺少有效的 MemoryClock.exe.config。");
             Version fileVer = ParseReleaseVersion(FileVersionInfo.GetVersionInfo(stagedExe).FileVersion);
             Version asmVer = Normalize(AssemblyName.GetAssemblyName(stagedExe).Version);
             if (!IsNewer(fileVer, currentVersion) || !IsNewer(asmVer, currentVersion))
@@ -292,9 +309,13 @@ namespace MemoryClock
                 "}",
                 "New-Item -ItemType Directory -Path $backup -Force | Out-Null",
                 "$stagedFiles = Get-ChildItem -LiteralPath $stage -File",
+                "$existedMap = @{}",
                 "foreach ($f in $stagedFiles) {",
                 "    $existing = Join-Path $install $f.Name",
-                "    if (Test-Path -LiteralPath $existing) { Copy-Item -LiteralPath $existing -Destination (Join-Path $backup $f.Name) -Force }",
+                "    if (Test-Path -LiteralPath $existing) {",
+                "        $existedMap[$f.Name] = $true",
+                "        Copy-Item -LiteralPath $existing -Destination (Join-Path $backup $f.Name) -Force",
+                "    }",
                 "}",
                 "$copied = $false",
                 "for ($try = 0; $try -lt 12; $try++) {",
@@ -305,17 +326,31 @@ namespace MemoryClock
                 "        $copied = $true; break",
                 "    } catch { Start-Sleep -Milliseconds 350 }",
                 "}",
+                "$canLaunch = $copied",
                 "if (-not $copied) {",
-                "    foreach ($b in (Get-ChildItem -LiteralPath $backup -File -ErrorAction SilentlyContinue)) {",
-                "        Copy-Item -LiteralPath $b.FullName -Destination (Join-Path $install $b.Name) -Force -ErrorAction SilentlyContinue",
+                "    $rollbackOk = $true",
+                "    foreach ($f in $stagedFiles) {",
+                "        $target = Join-Path $install $f.Name",
+                "        try {",
+                "            if ($existedMap.ContainsKey($f.Name)) {",
+                "                Copy-Item -LiteralPath (Join-Path $backup $f.Name) -Destination $target -Force",
+                "            } elseif (Test-Path -LiteralPath $target) {",
+                "                Remove-Item -LiteralPath $target -Force",
+                "            }",
+                "        } catch { $rollbackOk = $false }",
                 "    }",
+                "    $canLaunch = $rollbackOk",
                 "}",
-                "if (Test-Path -LiteralPath $exe) {",
-                "    if ([string]::IsNullOrEmpty($relaunchArg)) { Start-Process -FilePath $exe -WorkingDirectory $install }",
-                "    else { Start-Process -FilePath $exe -ArgumentList $relaunchArg -WorkingDirectory $install }",
-                "}",
-                "Start-Sleep -Milliseconds 300",
-                "Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue"
+                "if ($canLaunch) {",
+                "    if (Test-Path -LiteralPath $exe) {",
+                "        if ([string]::IsNullOrEmpty($relaunchArg)) { Start-Process -FilePath $exe -WorkingDirectory $install }",
+                "        else { Start-Process -FilePath $exe -ArgumentList $relaunchArg -WorkingDirectory $install }",
+                "    }",
+                "    Start-Sleep -Milliseconds 300",
+                "    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue",
+                "} else {",
+                "    exit 2",
+                "}"
             });
             // UTF-8 with BOM so Windows PowerShell 5.1 always decodes reliably on any locale.
             File.WriteAllText(scriptPath, script, new UTF8Encoding(true));
@@ -339,11 +374,15 @@ namespace MemoryClock
 
         internal static void ApplyOnlineUpdate(UpdateInfo info, string installDir, int currentPid, string relaunchArg)
         {
+            if (WindowsMemory.IsAdmin())
+                throw new InvalidOperationException("管理员模式不执行原地更新，请退出后直接打开程序再更新。");
             if (info == null || !IsOfficialAssetUrl(info.DownloadUrl))
                 throw new InvalidOperationException("更新包地址不受信任。");
+            if (string.IsNullOrEmpty(ParseSha256Digest("sha256:" + (info.ExpectedSha256 ?? ""))))
+                throw new InvalidOperationException("更新包缺少有效的 SHA-256 校验值，已中止安装。");
             VerifyWritableDirectory(installDir);
-            EnsureTls12();
-            string workRoot = CreateWorkspaceDirectory(WindowsMemory.IsAdmin());
+            string workRoot = Path.Combine(Path.GetTempPath(), "MemoryClock-upd-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(workRoot);
             string zipPath = Path.Combine(workRoot, PortableAssetName);
             string stagingDir = Path.Combine(workRoot, "stage");
             try
@@ -359,65 +398,140 @@ namespace MemoryClock
             }
         }
 
-        private static HttpWebResponse GetVerifiedResponse(Uri startUri, string accept, int timeoutMs)
+        internal static void RunWithDeadline(int totalDeadlineMs, string timeoutMessage, Action<Action<Action>, Func<bool>, Stopwatch> work)
         {
-            Uri current = startUri;
-            for (int hop = 0; hop <= MaxRedirects; hop++)
+            var deadline = Stopwatch.StartNew();
+            object sync = new object();
+            Action cancelAction = null;
+            bool timedOut = false;
+            using (var timer = new Timer(_ =>
             {
-                if (!IsAllowedRedirectUri(current))
-                    throw new InvalidOperationException("更新地址跳转到不受信任的域名，已中止。");
-                var request = (HttpWebRequest)WebRequest.Create(current);
-                request.Method = "GET";
-                request.AllowAutoRedirect = false;
-                request.UserAgent = "MemoryClock/" + CurrentDisplayVersion;
-                if (!string.IsNullOrEmpty(accept)) request.Accept = accept;
-                request.Timeout = timeoutMs;
-                request.ReadWriteTimeout = timeoutMs;
-                var response = (HttpWebResponse)request.GetResponse();
-                int code = (int)response.StatusCode;
-                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
+                Action cancel;
+                lock (sync)
                 {
-                    string location = response.Headers["Location"];
-                    response.Dispose();
-                    Uri next;
-                    if (string.IsNullOrWhiteSpace(location) || !Uri.TryCreate(current, location, out next))
-                        throw new InvalidOperationException("更新跳转地址无效。");
-                    current = next;
-                    continue;
+                    timedOut = true;
+                    cancel = cancelAction;
                 }
-                if (code < 200 || code >= 300)
+                if (cancel != null)
                 {
-                    response.Dispose();
-                    throw new InvalidOperationException("更新服务返回状态 " + code + "。");
+                    try { cancel(); } catch { }
                 }
-                return response;
+            }, null, totalDeadlineMs, Timeout.Infinite))
+            {
+                Action<Action> setCancel = cancel =>
+                {
+                    lock (sync)
+                    {
+                        if (timedOut && cancel != null) throw new TimeoutException(timeoutMessage);
+                        cancelAction = cancel;
+                    }
+                };
+                Func<bool> isTimedOut = () =>
+                {
+                    lock (sync) { return timedOut; }
+                };
+                try
+                {
+                    work(setCancel, isTimedOut, deadline);
+                    if (isTimedOut() || deadline.ElapsedMilliseconds > totalDeadlineMs)
+                        throw new TimeoutException(timeoutMessage);
+                }
+                catch (Exception ex)
+                {
+                    if (ex is TimeoutException) throw;
+                    if (isTimedOut()) throw new TimeoutException(timeoutMessage, ex);
+                    throw;
+                }
+                finally
+                {
+                    lock (sync) { cancelAction = null; }
+                }
             }
-            throw new InvalidOperationException("更新重定向次数过多。");
+        }
+
+        private static void RunWithVerifiedResponse(Uri startUri, string accept, int totalDeadlineMs, string timeoutMessage, Action<HttpWebResponse, Stopwatch> handleResponse)
+        {
+            RunWithDeadline(totalDeadlineMs, timeoutMessage, (setCancel, isTimedOut, deadline) =>
+            {
+                Uri current = startUri;
+                for (int hop = 0; hop <= MaxRedirects; hop++)
+                {
+                    int remaining = totalDeadlineMs - (int)deadline.ElapsedMilliseconds;
+                    if (remaining <= 0 || isTimedOut()) throw new TimeoutException(timeoutMessage);
+                    if (!IsAllowedRedirectUri(current))
+                        throw new InvalidOperationException("更新地址跳转到不受信任的域名，已中止。");
+                    var request = (HttpWebRequest)WebRequest.Create(current);
+                    request.Method = "GET";
+                    request.AllowAutoRedirect = false;
+                    request.UserAgent = "MemoryClock/" + CurrentDisplayVersion;
+                    if (!string.IsNullOrEmpty(accept)) request.Accept = accept;
+                    int hopTimeout = Math.Min(remaining, 15000);
+                    request.Timeout = hopTimeout;
+                    request.ReadWriteTimeout = hopTimeout;
+                    setCancel(request.Abort);
+                    using (var response = (HttpWebResponse)request.GetResponse())
+                    {
+                        int code = (int)response.StatusCode;
+                        if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
+                        {
+                            string location = response.Headers["Location"];
+                            setCancel(null);
+                            Uri next;
+                            if (string.IsNullOrWhiteSpace(location) || !Uri.TryCreate(current, location, out next))
+                                throw new InvalidOperationException("更新跳转地址无效。");
+                            current = next;
+                            continue;
+                        }
+                        if (code < 200 || code >= 300)
+                            throw new InvalidOperationException("更新服务返回状态 " + code + "。");
+                        handleResponse(response, deadline);
+                        return;
+                    }
+                }
+                throw new InvalidOperationException("更新重定向次数过多。");
+            });
+        }
+
+        internal static byte[] ReadBoundedBytes(Stream input, int maxBytes, Stopwatch deadline, int totalDeadlineMs, string tooLargeMessage, string timeoutMessage)
+        {
+            using (var memory = new MemoryStream())
+            {
+                byte[] buffer = new byte[16384];
+                int read;
+                while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    if (deadline.ElapsedMilliseconds > totalDeadlineMs) throw new TimeoutException(timeoutMessage);
+                    if (memory.Length + read > maxBytes) throw new InvalidDataException(tooLargeMessage);
+                    memory.Write(buffer, 0, read);
+                }
+                if (deadline.ElapsedMilliseconds > totalDeadlineMs) throw new TimeoutException(timeoutMessage);
+                return memory.ToArray();
+            }
         }
 
         private static void DownloadFileVerified(Uri uri, string destination)
         {
-            var deadline = Stopwatch.StartNew();
-            using (HttpWebResponse response = GetVerifiedResponse(uri, null, 20000))
-            using (Stream input = response.GetResponseStream())
-            using (FileStream output = File.Create(destination))
+            RunWithVerifiedResponse(uri, null, DownloadDeadlineMs, "更新包下载超时。", (response, deadline) =>
             {
-                byte[] buffer = new byte[32768];
-                long total = 0;
-                int read;
-                while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                using (Stream input = response.GetResponseStream())
                 {
-                    if (deadline.ElapsedMilliseconds > 90000) throw new TimeoutException("更新包下载超时。");
-                    total += read;
-                    if (total > MaxPackageBytes) throw new InvalidDataException("更新包体积异常，已中止下载。");
-                    output.Write(buffer, 0, read);
+                    if (input == null) throw new InvalidDataException("更新服务未返回安装包内容。");
+                    using (FileStream output = File.Create(destination))
+                    {
+                        byte[] buffer = new byte[32768];
+                        long total = 0;
+                        int read;
+                        while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                        {
+                            if (deadline.ElapsedMilliseconds > DownloadDeadlineMs) throw new TimeoutException("更新包下载超时。");
+                            total += read;
+                            if (total > MaxPackageBytes) throw new InvalidDataException("更新包体积异常，已中止下载。");
+                            output.Write(buffer, 0, read);
+                        }
+                        if (deadline.ElapsedMilliseconds > DownloadDeadlineMs) throw new TimeoutException("更新包下载超时。");
+                    }
                 }
-            }
-        }
-
-        private static void EnsureTls12()
-        {
-            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            });
         }
 
         private static void VerifyWritableDirectory(string dir)

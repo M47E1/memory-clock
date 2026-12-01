@@ -25,8 +25,8 @@ using Forms = System.Windows.Forms;
 
 [assembly: AssemblyTitle("Memory Clock")]
 [assembly: AssemblyDescription("Windows memory cleaner based on Mem Reduct · GNU GPLv3")]
-[assembly: AssemblyVersion("1.6.1.0")]
-[assembly: AssemblyFileVersion("1.6.1.0")]
+[assembly: AssemblyVersion("1.6.2.0")]
+[assembly: AssemblyFileVersion("1.6.2.0")]
 [assembly: TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
 
 namespace MemoryClock
@@ -121,7 +121,16 @@ namespace MemoryClock
                     bool owns;
                     try { owns = mutex.WaitOne(request != null ? 10000 : 0); }
                     catch (AbandonedMutexException) { owns = true; }
-                    if (!owns) { if (!trayOnly) show.Set(); return 0; }
+                    if (!owns)
+                    {
+                        if (!trayOnly) show.Set();
+                        if (request != null)
+                        {
+                            MessageBox.Show("检测到当前账户下已有内存时钟正在运行，本次清理请求未能接管；请直接切到已打开的窗口操作。",
+                                "内存时钟", MessageBoxButton.OK, MessageBoxImage.Information);
+                        }
+                        return 0;
+                    }
                     try
                     {
                         var application = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
@@ -608,13 +617,13 @@ namespace MemoryClock
             if (withTray)
             {
                 timer.Start();
-                if (settings.AutoUpdate)
+                if (settings.AutoUpdate && !admin)
                 {
                     startupUpdateTimer = new DispatcherTimer(DispatcherPriority.Background, View.Dispatcher) { Interval = TimeSpan.FromSeconds(4) };
                     startupUpdateTimer.Tick += (sender, evt) =>
                     {
                         startupUpdateTimer.Stop();
-                        if (settings.AutoUpdate) CheckForUpdateAsync(false, true);
+                        if (settings.AutoUpdate && !admin) CheckForUpdateAsync(false, true);
                     };
                     startupUpdateTimer.Start();
                 }
@@ -715,7 +724,7 @@ namespace MemoryClock
                     availableUpdate = task.Result.Item1;
                     if (availableUpdate != null)
                     {
-                        if (allowAutoInstall && settings.AutoUpdate)
+                        if (allowAutoInstall && settings.AutoUpdate && !admin)
                         {
                             if (busy) pendingAutoInstall = true;
                             else
@@ -737,6 +746,12 @@ namespace MemoryClock
         internal void InstallAvailableUpdateAsync()
         {
             if (closing || installingUpdate || availableUpdate == null) return;
+            if (admin)
+            {
+                updateError = "管理员模式不直接更新，请从托盘退出后直接打开程序再更新。";
+                UpdateUpdateUI();
+                return;
+            }
             if (busy)
             {
                 updateError = "正在清理内存，请等本轮结束后再更新。";
@@ -807,12 +822,22 @@ namespace MemoryClock
             }
             else if (availableUpdate != null)
             {
-                updateButton.Content = "一键更新 " + availableUpdate.DisplayVersion;
-                updateButton.Background = (Brush)View.Resources["Lime"];
-                updateButton.Foreground = (Brush)View.Resources["MemoryInk"];
-                updateButton.ToolTip = updateError != null
-                    ? updateError + "（点击重试一键更新）"
-                    : "发现新版本 " + availableUpdate.DisplayVersion + "，点击自动下载替换并重启。";
+                if (admin)
+                {
+                    updateButton.Content = "发现 " + availableUpdate.DisplayVersion + " · 需退出后更新";
+                    updateButton.Background = (Brush)View.Resources["Panel"];
+                    updateButton.Foreground = (Brush)View.Resources["Amber"];
+                    updateButton.ToolTip = "管理员模式不执行原地更新；请从托盘退出后直接打开程序再一键更新。";
+                }
+                else
+                {
+                    updateButton.Content = "一键更新 " + availableUpdate.DisplayVersion;
+                    updateButton.Background = (Brush)View.Resources["Lime"];
+                    updateButton.Foreground = (Brush)View.Resources["MemoryInk"];
+                    updateButton.ToolTip = updateError != null
+                        ? updateError + "（点击重试一键更新）"
+                        : "发现新版本 " + availableUpdate.DisplayVersion + "，点击自动下载替换并重启。";
+                }
             }
             else if (updateError != null)
             {
@@ -842,7 +867,9 @@ namespace MemoryClock
                 trayUpdate.Enabled = !checkingUpdate && !installingUpdate;
                 trayUpdate.Text = installingUpdate && availableUpdate != null
                     ? "正在更新 " + availableUpdate.DisplayVersion + "…"
-                    : availableUpdate != null ? "一键更新到 " + availableUpdate.DisplayVersion : "检查更新";
+                    : availableUpdate != null
+                        ? (admin ? "发现 " + availableUpdate.DisplayVersion + "（退出后更新）" : "一键更新到 " + availableUpdate.DisplayVersion)
+                        : "检查更新";
             }
             if (trayAutoUpdate != null) trayAutoUpdate.Checked = settings.AutoUpdate;
             UpdateCompactMenu();
@@ -1460,7 +1487,9 @@ namespace MemoryClock
             mUpdate.IsEnabled = !checkingUpdate && !installingUpdate;
             mUpdate.Header = installingUpdate && availableUpdate != null
                 ? "正在更新 " + availableUpdate.DisplayVersion + "…"
-                : availableUpdate != null ? "一键更新到 " + availableUpdate.DisplayVersion : "检查更新";
+                : availableUpdate != null
+                    ? (admin ? "发现 " + availableUpdate.DisplayVersion + "（退出后更新）" : "一键更新到 " + availableUpdate.DisplayVersion)
+                    : "检查更新";
         }
 
         private void UpdateCompact()

@@ -109,8 +109,23 @@ namespace MemoryClock
             string[] lines;
             try
             {
-                if (new FileInfo(path).Length > 2048) throw new FormatException("设置文件格式有误，请重新保存。");
-                lines = File.ReadAllLines(path, Encoding.UTF8);
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    byte[] buffer = new byte[2049];
+                    int total = 0, read;
+                    while (total < buffer.Length && (read = fs.Read(buffer, total, buffer.Length - total)) > 0)
+                        total += read;
+                    if (total > 2048) throw new FormatException("设置文件格式有误，请重新保存。");
+                    string text = Encoding.UTF8.GetString(buffer, 0, total);
+                    if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
+                    var parsedLines = new System.Collections.Generic.List<string>();
+                    using (var reader = new StringReader(text))
+                    {
+                        string line;
+                        while ((line = reader.ReadLine()) != null) parsedLines.Add(line);
+                    }
+                    lines = parsedLines.ToArray();
+                }
             }
             catch (FileNotFoundException) { return Default; }
             catch (DirectoryNotFoundException) { return Default; }
@@ -158,10 +173,43 @@ namespace MemoryClock
             throw new FormatException("设置文件格式有误，请重新保存。");
         }
 
+        private static void EnsureNoReparsePoint(string fullPath, bool includeTarget)
+        {
+            string root = (Path.GetPathRoot(fullPath) ?? "").TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string dir = Path.GetDirectoryName(fullPath);
+            while (!string.IsNullOrEmpty(dir))
+            {
+                string trimmed = dir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (string.Equals(trimmed, root, StringComparison.OrdinalIgnoreCase)) break;
+                FileAttributes attr;
+                try { attr = File.GetAttributes(dir); }
+                catch (FileNotFoundException) { attr = 0; }
+                catch (DirectoryNotFoundException) { attr = 0; }
+                if ((attr & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException("设置目录包含链接目标，已拒绝写入。");
+                string parent = Path.GetDirectoryName(dir);
+                if (string.Equals(parent, dir, StringComparison.OrdinalIgnoreCase)) break;
+                dir = parent;
+            }
+            if (includeTarget)
+            {
+                FileAttributes targetAttr;
+                try { targetAttr = File.GetAttributes(fullPath); }
+                catch (FileNotFoundException) { targetAttr = 0; }
+                catch (DirectoryNotFoundException) { targetAttr = 0; }
+                if ((targetAttr & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException("设置文件为链接目标，已拒绝写入。");
+            }
+        }
+
         internal void Save(string path)
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(path));
-            string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            string fullPath = Path.GetFullPath(path);
+            string dir = Path.GetDirectoryName(fullPath);
+            EnsureNoReparsePoint(fullPath, false);
+            Directory.CreateDirectory(dir);
+            EnsureNoReparsePoint(fullPath, true);
+            string temp = fullPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
             string location = CompactLeft.HasValue && CompactTop.HasValue
                 ? Math.Round(CompactLeft.Value).ToString(CultureInfo.InvariantCulture) + "," +
                   Math.Round(CompactTop.Value).ToString(CultureInfo.InvariantCulture)
@@ -180,7 +228,7 @@ namespace MemoryClock
                     location,
                     AutoUpdate ? "1" : "0"
                 }, new UTF8Encoding(false));
-                if (File.Exists(path)) File.Replace(temp, path, null); else File.Move(temp, path);
+                if (File.Exists(fullPath)) File.Replace(temp, fullPath, null); else File.Move(temp, fullPath);
             }
             finally { if (File.Exists(temp)) File.Delete(temp); }
         }

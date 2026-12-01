@@ -205,13 +205,17 @@ namespace MemoryClock
                 catch (AbandonedMutexException) { mutex.ReleaseMutex(); return Busy(); }
                 try
                 {
+                    bool peerRunning = false;
                     foreach (string name in new[] { "memreduct", "memreduct64", "WinMemoryCleaner" })
                     {
                         Process[] peers = Process.GetProcessesByName(name);
                         foreach (Process peer in peers) peer.Dispose();
-                        if (peers.Length > 0) return new CleanResult("检测到另一个内存清理器，请退出它后再试", false, null, null);
+                        if (peers.Length > 0) peerRunning = true;
                     }
-                    return Cleaner.Run(mode, Read, Apply);
+                    CleanResult result = Cleaner.Run(mode, Read, Apply);
+                    if (peerRunning && result.Success)
+                        return new CleanResult(result.Summary + "（提示：检测到其他同名清理工具在运行）", true, result.Before, result.After);
+                    return result;
                 }
                 finally { mutex.ReleaseMutex(); }
             }

@@ -86,10 +86,10 @@ namespace MemoryClock
 
         private static void CheckUpdater(string output)
         {
-            Need(Updater.CurrentDisplayVersion == "v1.6.1", "Unexpected assembly version: " + Updater.CurrentDisplayVersion);
-            Need(Updater.IsNewer(Updater.ParseReleaseVersion("v1.6.2"), new Version(1, 6, 1, 0)), "Newer release tag was not detected.");
-            Need(!Updater.IsNewer(Updater.ParseReleaseVersion("v1.6.1"), new Version(1, 6, 1, 0)), "Same release tag triggered update.");
-            Need(!Updater.IsNewer(Updater.ParseReleaseVersion("v1.6.0"), new Version(1, 6, 1, 0)), "Older release tag triggered downgrade.");
+            Need(Updater.CurrentDisplayVersion == "v1.6.2", "Unexpected assembly version: " + Updater.CurrentDisplayVersion);
+            Need(Updater.IsNewer(Updater.ParseReleaseVersion("v1.6.3"), new Version(1, 6, 2, 0)), "Newer release tag was not detected.");
+            Need(!Updater.IsNewer(Updater.ParseReleaseVersion("v1.6.2"), new Version(1, 6, 2, 0)), "Same release tag triggered update.");
+            Need(!Updater.IsNewer(Updater.ParseReleaseVersion("v1.6.1"), new Version(1, 6, 2, 0)), "Older release tag triggered downgrade.");
 
             Need(Updater.IsOfficialAssetUrl("https://github.com/M47E1/memory-clock/releases/download/v1.7.0/MemoryClock-portable.zip"),
                 "Official GitHub portable asset URL was rejected.");
@@ -111,59 +111,181 @@ namespace MemoryClock
 
             string shaGood = new string('a', 64);
             string validJson = "{\"tag_name\":\"v1.7.0\",\"html_url\":\"https://github.com/M47E1/memory-clock/releases/tag/v1.7.0\",\"draft\":false,\"prerelease\":false,\"assets\":[{\"name\":\"MemoryClock-portable.zip\",\"browser_download_url\":\"https://github.com/M47E1/memory-clock/releases/download/v1.7.0/MemoryClock-portable.zip\",\"size\":250000,\"digest\":\"sha256:" + shaGood + "\"}]}";
-            UpdateInfo parsed = Updater.ParseReleaseJson(validJson, new Version(1, 6, 1, 0));
+            UpdateInfo parsed = Updater.ParseReleaseJson(validJson, new Version(1, 6, 2, 0));
             Need(parsed != null && parsed.DisplayVersion == "v1.7.0" && parsed.ExpectedSha256 == shaGood, "Valid release JSON was not parsed.");
+            // Missing or malformed SHA-256 digest on a newer release must fail with InvalidDataException (not report up-to-date)
+            string noDigestJson = validJson.Replace(",\"digest\":\"sha256:" + shaGood + "\"", "");
+            bool missingDigestError = false;
+            try { Updater.ParseReleaseJson(noDigestJson, new Version(1, 6, 2, 0)); }
+            catch (InvalidDataException) { missingDigestError = true; }
+            Need(missingDigestError, "Release without SHA-256 digest did not raise validation error.");
+            string badDigestJson = validJson.Replace("sha256:" + shaGood, "sha256:1234");
+            bool badDigestError = false;
+            try { Updater.ParseReleaseJson(badDigestJson, new Version(1, 6, 2, 0)); }
+            catch (InvalidDataException) { badDigestError = true; }
+            Need(badDigestError, "Release with malformed SHA-256 digest did not raise validation error.");
             Need(Updater.ParseReleaseJson(validJson, new Version(1, 7, 0, 0)) == null, "Already-latest release returned an update.");
-            Need(Updater.ParseReleaseJson(validJson.Replace("\"draft\":false", "\"draft\":true"), new Version(1, 6, 1, 0)) == null, "Draft release was accepted.");
-            Need(Updater.ParseReleaseJson(validJson.Replace("\"prerelease\":false", "\"prerelease\":true"), new Version(1, 6, 1, 0)) == null, "Prerelease was accepted.");
+            Need(Updater.ParseReleaseJson(validJson.Replace("\"draft\":false", "\"draft\":true"), new Version(1, 6, 2, 0)) == null, "Draft release was accepted.");
+            Need(Updater.ParseReleaseJson(validJson.Replace("\"prerelease\":false", "\"prerelease\":true"), new Version(1, 6, 2, 0)) == null, "Prerelease was accepted.");
+
+            // Shared total deadline must abort a blocked read cleanly
+            bool deadlineAborted = false;
+            using (var gate = new ManualResetEventSlim(false))
+            {
+                try
+                {
+                    Updater.RunWithDeadline(120, "超时", (setCancel, isTimedOut, sw) =>
+                    {
+                        setCancel(gate.Set);
+                        gate.Wait(3000);
+                    });
+                }
+                catch (TimeoutException) { deadlineAborted = true; }
+            }
+            Need(deadlineAborted, "Shared deadline did not abort blocked update operation.");
+
+            // ReadBoundedBytes must reject oversized streams and post-EOF elapsed deadlines
+            bool tooBigStream = false;
+            try
+            {
+                using (var ms = new MemoryStream(new byte[64]))
+                    Updater.ReadBoundedBytes(ms, 32, Stopwatch.StartNew(), 5000, "too big", "timeout");
+            }
+            catch (InvalidDataException) { tooBigStream = true; }
+            Need(tooBigStream, "Oversized response stream was not rejected.");
+
+            bool eofExpired = false;
+            try
+            {
+                var oldSw = Stopwatch.StartNew();
+                Thread.Sleep(30);
+                using (var ms = new MemoryStream(new byte[0]))
+                    Updater.ReadBoundedBytes(ms, 32, oldSw, 10, "too big", "timeout");
+            }
+            catch (TimeoutException) { eofExpired = true; }
+            Need(eofExpired, "Post-EOF expired deadline was not enforced.");
 
             string sandbox = Path.Combine(output, "updater-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(sandbox);
+            string junctionDir = Path.Combine(sandbox, "link-parent");
             try
             {
-                // Zip-slip rejection
+                string selfExe = System.Reflection.Assembly.GetExecutingAssembly().Location;
+
+                // Zip-slip / subdirectory rejection
                 string evilZip = Path.Combine(sandbox, "evil.zip");
                 using (var archive = ZipFile.Open(evilZip, ZipArchiveMode.Create))
                 {
                     var entry = archive.CreateEntry("../escape.txt");
                     using (var w = new StreamWriter(entry.Open())) w.Write("bad");
                 }
+                string evilSha = Updater.ComputeSha256Hex(evilZip);
                 bool blocked = false;
-                try { Updater.ExtractVerifiedPackage(evilZip, Path.Combine(sandbox, "s1"), new Version(1, 6, 0, 0), new Version(1, 6, 1, 0)); }
+                try { Updater.ExtractVerifiedPackage(evilZip, Path.Combine(sandbox, "s1"), new Version(1, 6, 1, 0), new Version(1, 6, 2, 0), evilSha); }
                 catch (InvalidDataException) { blocked = true; }
                 Need(blocked, "Zip-slip entry was not rejected.");
 
-                // Valid portable zip containing current VerifyClock.exe (1.6.1.0)
-                string goodZip = Path.Combine(sandbox, "good.zip");
-                string selfExe = System.Reflection.Assembly.GetExecutingAssembly().Location;
-                using (var archive = ZipFile.Open(goodZip, ZipArchiveMode.Create))
+                // Non-whitelisted extra file rejection
+                string extraZip = Path.Combine(sandbox, "extra.zip");
+                using (var archive = ZipFile.Open(extraZip, ZipArchiveMode.Create))
+                {
                     archive.CreateEntryFromFile(selfExe, "MemoryClock.exe");
+                    using (var w = new StreamWriter(archive.CreateEntry("MemoryClock.exe.config").Open())) w.Write("<configuration/>");
+                    using (var w = new StreamWriter(archive.CreateEntry("LICENSE").Open())) w.Write("GPL");
+                    using (var w = new StreamWriter(archive.CreateEntry("README.md").Open())) w.Write("# MC");
+                    using (var w = new StreamWriter(archive.CreateEntry("MemoryClock-source.zip").Open())) w.Write("PK");
+                    using (var w = new StreamWriter(archive.CreateEntry("rogue.dll").Open())) w.Write("bad");
+                }
+                string extraSha = Updater.ComputeSha256Hex(extraZip);
+                bool extraBlocked = false;
+                try { Updater.ExtractVerifiedPackage(extraZip, Path.Combine(sandbox, "sExtra"), new Version(1, 6, 1, 0), new Version(1, 6, 2, 0), extraSha); }
+                catch (InvalidDataException) { extraBlocked = true; }
+                Need(extraBlocked, "Unexpected non-whitelisted ZIP entry was allowed.");
+
+                // Incomplete zip (missing MemoryClock.exe.config / required files) must be rejected
+                string incompleteZip = Path.Combine(sandbox, "incomplete.zip");
+                using (var archive = ZipFile.Open(incompleteZip, ZipArchiveMode.Create))
+                    archive.CreateEntryFromFile(selfExe, "MemoryClock.exe");
+                string incompleteSha = Updater.ComputeSha256Hex(incompleteZip);
+                bool incompleteBlocked = false;
+                try { Updater.ExtractVerifiedPackage(incompleteZip, Path.Combine(sandbox, "sIncomplete"), new Version(1, 6, 1, 0), new Version(1, 6, 2, 0), incompleteSha); }
+                catch (InvalidDataException) { incompleteBlocked = true; }
+                Need(incompleteBlocked, "Incomplete portable ZIP missing required files was allowed.");
+
+                // Valid portable zip containing all 5 required files and current VerifyClock.exe (1.6.2.0)
+                string goodZip = Path.Combine(sandbox, "good.zip");
+                using (var archive = ZipFile.Open(goodZip, ZipArchiveMode.Create))
+                {
+                    archive.CreateEntryFromFile(selfExe, "MemoryClock.exe");
+                    using (var w = new StreamWriter(archive.CreateEntry("MemoryClock.exe.config").Open())) w.Write("<configuration/>");
+                    using (var w = new StreamWriter(archive.CreateEntry("LICENSE").Open())) w.Write("GPLv3");
+                    using (var w = new StreamWriter(archive.CreateEntry("README.md").Open())) w.Write("# MemoryClock");
+                    using (var w = new StreamWriter(archive.CreateEntry("MemoryClock-source.zip").Open())) w.Write("PK");
+                }
                 string actualSha = Updater.ComputeSha256Hex(goodZip);
+
+                // Missing digest must be rejected (no fail-open)
+                bool missingHashBlocked = false;
+                try { Updater.ExtractVerifiedPackage(goodZip, Path.Combine(sandbox, "sNoHash"), new Version(1, 6, 1, 0), new Version(1, 6, 2, 0), null); }
+                catch (InvalidDataException) { missingHashBlocked = true; }
+                Need(missingHashBlocked, "Package without SHA-256 digest was allowed.");
 
                 // Bad digest must be rejected
                 bool badHashBlocked = false;
-                try { Updater.ExtractVerifiedPackage(goodZip, Path.Combine(sandbox, "sBadHash"), new Version(1, 6, 0, 0), new Version(1, 6, 1, 0), new string('0', 64)); }
+                try { Updater.ExtractVerifiedPackage(goodZip, Path.Combine(sandbox, "sBadHash"), new Version(1, 6, 1, 0), new Version(1, 6, 2, 0), new string('0', 64)); }
                 catch (InvalidDataException) { badHashBlocked = true; }
                 Need(badHashBlocked, "Mismatched SHA-256 digest was accepted.");
 
                 // Same version must be rejected to prevent update loops
                 bool sameBlocked = false;
-                try { Updater.ExtractVerifiedPackage(goodZip, Path.Combine(sandbox, "s2"), new Version(1, 6, 1, 0), new Version(1, 6, 1, 0), actualSha); }
+                try { Updater.ExtractVerifiedPackage(goodZip, Path.Combine(sandbox, "s2"), new Version(1, 6, 2, 0), new Version(1, 6, 2, 0), actualSha); }
                 catch (InvalidOperationException) { sameBlocked = true; }
                 Need(sameBlocked, "Same-version package was allowed to overwrite.");
 
-                // Mismatched expected tag version (1.7.0.0 tag vs 1.6.1.0 binary) must be rejected
+                // Mismatched expected tag version (1.7.0.0 tag vs 1.6.2.0 binary) must be rejected
                 bool mismatchBlocked = false;
-                try { Updater.ExtractVerifiedPackage(goodZip, Path.Combine(sandbox, "sMis"), new Version(1, 6, 0, 0), new Version(1, 7, 0, 0), actualSha); }
+                try { Updater.ExtractVerifiedPackage(goodZip, Path.Combine(sandbox, "sMis"), new Version(1, 6, 1, 0), new Version(1, 7, 0, 0), actualSha); }
                 catch (InvalidOperationException) { mismatchBlocked = true; }
                 Need(mismatchBlocked, "Binary version mismatching release tag was allowed.");
 
-                // Older baseline (1.6.0.0) accepts verified 1.6.1.0 package matching tag and SHA-256
+                // Older baseline (1.6.1.0) accepts verified 1.6.2.0 package matching tag and SHA-256
                 string stageOk = Path.Combine(sandbox, "s3");
-                Updater.ExtractVerifiedPackage(goodZip, stageOk, new Version(1, 6, 0, 0), new Version(1, 6, 1, 0), actualSha);
-                Need(File.Exists(Path.Combine(stageOk, "MemoryClock.exe")), "Verified package did not extract MemoryClock.exe.");
+                Updater.ExtractVerifiedPackage(goodZip, stageOk, new Version(1, 6, 1, 0), new Version(1, 6, 2, 0), actualSha);
+                Need(File.Exists(Path.Combine(stageOk, "MemoryClock.exe")) && File.Exists(Path.Combine(stageOk, "MemoryClock.exe.config")),
+                    "Verified package did not extract required files.");
+
+                // Oversized settings file rejected on stream read
+                string bigSettings = Path.Combine(sandbox, "big.txt");
+                File.WriteAllText(bigSettings, new string('x', 2500));
+                bool bigBlocked = false;
+                try { Settings.Load(bigSettings); }
+                catch (FormatException) { bigBlocked = true; }
+                Need(bigBlocked, "Oversized settings file was accepted.");
+
+                // Ancestor NTFS directory junction must be rejected BEFORE creating nested directories
+                string realTarget = Path.Combine(sandbox, "real-target");
+                Directory.CreateDirectory(realTarget);
+                var mklink = new ProcessStartInfo("cmd.exe", "/c mklink /J \"" + junctionDir + "\" \"" + realTarget + "\"")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                using (Process proc = Process.Start(mklink))
+                {
+                    proc.WaitForExit(5000);
+                    Need(proc.ExitCode == 0, "Could not create test directory junction.");
+                }
+                bool junctionBlocked = false;
+                try { Settings.Default.Save(Path.Combine(junctionDir, "nested", "schedule.txt")); }
+                catch (IOException) { junctionBlocked = true; }
+                Need(junctionBlocked && !Directory.Exists(Path.Combine(realTarget, "nested")),
+                    "Settings.Save followed an ancestor directory junction.");
             }
-            finally { Directory.Delete(sandbox, true); }
+            finally
+            {
+                if (Directory.Exists(junctionDir)) try { Directory.Delete(junctionDir, false); } catch { }
+                Directory.Delete(sandbox, true);
+            }
         }
 
         private static void CheckSchedule()
@@ -564,21 +686,19 @@ namespace MemoryClock
                     WaitFor(() => executed == 6 && actual == CleanMode.Strong && page.Find<Button>("Clean").IsEnabled);
                     Need(Settings.Load(settingsPath).Mode == CleanMode.Strong, "Manual clean did not persist selected mode.");
 
-                    // One-click update & startup auto-update verification (offline mocked)
+                    // Admin instance MUST block both one-click install and auto-install (H2 security boundary)
                     var updateBtn = page.Find<Button>("UpdateButton");
                     mockRemoteUpdate = null;
                     updateBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                     WaitFor(() => ((string)updateBtn.Content).Contains("已是最新"));
                     mockRemoteUpdate = new UpdateInfo(new Version(1, 7, 0, 0), "v1.7.0",
                         "https://github.com/M47E1/memory-clock/releases/download/v1.7.0/MemoryClock-portable.zip",
-                        "https://github.com/M47E1/memory-clock/releases/tag/v1.7.0", 250000);
-                    page.CheckForUpdateAsync(true, false);
-                    WaitFor(() => ((string)updateBtn.Content) == "一键更新 v1.7.0");
-                    updateBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                    WaitFor(() => updateApplies == 1 && lastUpdateRelaunchArg == "");
-                    // Startup auto-install path applies immediately without needing a click
+                        "https://github.com/M47E1/memory-clock/releases/tag/v1.7.0", 250000, new string('b', 64));
                     page.CheckForUpdateAsync(false, true);
-                    WaitFor(() => updateApplies == 2);
+                    WaitFor(() => ((string)updateBtn.Content).Contains("需退出后更新"));
+                    updateBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    Refresh(view);
+                    Need(updateApplies == 0, "Elevated admin instance must never run in-place update.");
                     // Compact context menu AutoUpdate toggle persists
                     var menuAutoUpdate = (MenuItem)mini.FindName("MenuAutoUpdate");
                     Need(menuAutoUpdate.IsChecked, "AutoUpdate should default to enabled.");
@@ -588,6 +708,45 @@ namespace MemoryClock
                     Need(Settings.Load(settingsPath).AutoUpdate, "MenuAutoUpdate did not persist toggle on.");
                 }
                 finally { view.Close(); }
+            }
+
+            // Standard (non-admin) instance CAN perform both one-click update and startup auto-install
+            int stdApplies = 0;
+            string stdRelaunchArg = null;
+            bool throwBadDigest = false;
+            using (var stdPage = new Dashboard(settingsPath, false,
+                () => new Reading { Total = 16UL << 30, Available = 6UL << 30, Committed = 18UL << 30, CommitLimit = 48UL << 30 },
+                mode => new CleanResult("拒绝", false, null, null),
+                null, false, () => elapsed, () => "C: · 已分配 32 GB", () => { }, startup,
+                () => false, () => "当前占用内存前三\n1. chrome · 4.20 GB",
+                () =>
+                {
+                    if (throwBadDigest) throw new InvalidDataException("新版本缺少有效的 SHA-256 校验值，已拒绝更新。");
+                    return mockRemoteUpdate;
+                },
+                (info, relaunchArg) => { Interlocked.Increment(ref stdApplies); stdRelaunchArg = relaunchArg; }))
+            {
+                Window stdView = stdPage.View;
+                stdView.WindowStartupLocation = WindowStartupLocation.Manual;
+                stdView.Left = -10000; stdView.Top = -10000; stdView.ShowActivated = false; stdView.ShowInTaskbar = false;
+                stdView.Show();
+                try
+                {
+                    Refresh(stdView);
+                    var stdBtn = stdPage.Find<Button>("UpdateButton");
+                    throwBadDigest = true;
+                    stdPage.CheckForUpdateAsync(true, false);
+                    WaitFor(() => ((string)stdBtn.Content).Contains("检查失败") && stdBtn.IsEnabled);
+                    Need(stdApplies == 0, "Validation error should not trigger update apply.");
+                    throwBadDigest = false;
+                    stdPage.CheckForUpdateAsync(true, false);
+                    WaitFor(() => ((string)stdBtn.Content) == "一键更新 v1.7.0" && stdBtn.IsEnabled);
+                    stdBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    WaitFor(() => stdApplies == 1 && stdRelaunchArg == "" && stdBtn.IsEnabled);
+                    stdPage.CheckForUpdateAsync(false, true);
+                    WaitFor(() => stdApplies == 2 && stdBtn.IsEnabled);
+                }
+                finally { stdView.Close(); }
             }
             File.Delete(settingsPath); Directory.Delete(temp);
         }
